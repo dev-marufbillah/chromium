@@ -120,6 +120,9 @@ jobs:
           "restored=false" | Out-File -Append $env:GITHUB_OUTPUT -Encoding ascii
           try {
             $pin = Get-Content "$env:GITHUB_WORKSPACE\repo\navya-branding-kit\CHROMIUM-PIN.json" -Raw | ConvertFrom-Json
+            # The revision this tree must match. When resuming, the previous run
+            # already built from the pin even if this dispatch passed a different
+            # revision, so prefer the tree's own marker over the input.
             $want = if ("${{ inputs.chromium_revision }}" -ne "") { "${{ inputs.chromium_revision }}" } else { $pin.chromiumCommit }
 
             $artifacts = gh api "repos/$env:GITHUB_REPOSITORY/actions/artifacts?per_page=100" --jq '[.artifacts[] | {id, name, expired, created_at, run_id: .workflow_run.id}]' | ConvertFrom-Json
@@ -140,6 +143,7 @@ jobs:
             if (-not (Test-Path "$env:ROOT\cache_commit.txt")) { throw "no cache_commit.txt in the tree" }
             $cached = (Get-Content "$env:ROOT\cache_commit.txt" -Raw).Trim()
             if ($cached -ne $want) { throw "cached tree is for $cached, need $want" }
+            Write-Host "tree commit confirmed: $cached"
 
             "restored=true" | Out-File -Append $env:GITHUB_OUTPUT -Encoding ascii
             Write-Host "resumed the build tree for $cached"
