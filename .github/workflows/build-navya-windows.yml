@@ -1,0 +1,244 @@
+# NAVYA Browser - Windows x64 build, verify and release
+#
+# Runs entirely on GitHub-hosted windows-latest runners (free for public repos).
+# No machine of your own is required.
+#
+#   Visual Studio 2026  - required by Chromium, present on windows-latest
+#   D:\ drive           - ~147 GB free, enough for a ~100 GB build
+#
+# A cold Chromium build takes longer than the 6-hour job limit on a 4-core
+# runner, so the compile is chained across stages (build-stage.yml). Each stage
+# compiles for a fixed budget and hands the whole tree to the next one. The run
+# finishes at the first stage that completes mini_installer.
+#
+# Release publication happens only in the final job, only when the compile
+# succeeded AND the installer passed install/launch/uninstall verification.
+# Nothing is ever pushed to an upstream repository.
+name: NAVYA Browser (Windows x64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      chromium_revision:
+        description: "Chromium commit (blank = the branding-verified pin)"
+        required: false
+        default: ""
+      publish_release:
+        description: "Publish a GitHub Release once the build and tests pass"
+        type: boolean
+        default: true
+      release_notes_extra:
+        description: "Extra Markdown appended to the release notes (optional)"
+        required: false
+        default: ""
+
+concurrency:
+  group: navya-build-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  stage-1:
+    uses: ./.github/workflows/build-stage.yml
+    with: { stage: 1, previous: 0, chromium_revision: "${{ inputs.chromium_revision }}" }
+  stage-2:
+    needs: stage-1
+    if: needs.stage-1.outputs.finished == 'false'
+    uses: ./.github/workflows/build-stage.yml
+    with: { stage: 2, previous: 1, chromium_revision: "${{ inputs.chromium_revision }}" }
+  stage-3:
+    needs: stage-2
+    if: needs.stage-2.outputs.finished == 'false'
+    uses: ./.github/workflows/build-stage.yml
+    with: { stage: 3, previous: 2, chromium_revision: "${{ inputs.chromium_revision }}" }
+  stage-4:
+    needs: stage-3
+    if: needs.stage-3.outputs.finished == 'false'
+    uses: ./.github/workflows/build-stage.yml
+    with: { stage: 4, previous: 3, chromium_revision: "${{ inputs.chromium_revision }}" }
+  stage-5:
+    needs: stage-4
+    if: needs.stage-4.outputs.finished == 'false'
+    uses: ./.github/workflows/build-stage.yml
+    with: { stage: 5, previous: 4, chromium_revision: "${{ inputs.chromium_revision }}" }
+  stage-6:
+    needs: stage-5
+    if: needs.stage-5.outputs.finished == 'false'
+    uses: ./.github/workflows/build-stage.yml
+    with: { stage: 6, previous: 5, chromium_revision: "${{ inputs.chromium_revision }}" }
+  stage-7:
+    needs: stage-6
+    if: needs.stage-6.outputs.finished == 'false'
+    uses: ./.github/workflows/build-stage.yml
+    with: { stage: 7, previous: 6, chromium_revision: "${{ inputs.chromium_revision }}" }
+  stage-8:
+    needs: stage-7
+    if: needs.stage-7.outputs.finished == 'false'
+    uses: ./.github/workflows/build-stage.yml
+    with: { stage: 8, previous: 7, chromium_revision: "${{ inputs.chromium_revision }}" }
+
+  # ---------------------------------------------------------------------------
+  # Release. Runs only if some stage actually finished the build.
+  # ---------------------------------------------------------------------------
+  release:
+    name: Publish release
+    needs: [stage-1, stage-2, stage-3, stage-4, stage-5, stage-6, stage-7, stage-8]
+    if: |
+      always() &&
+      !cancelled() &&
+      (needs.stage-1.outputs.finished == 'true' ||
+       needs.stage-2.outputs.finished == 'true' ||
+       needs.stage-3.outputs.finished == 'true' ||
+       needs.stage-4.outputs.finished == 'true' ||
+       needs.stage-5.outputs.finished == 'true' ||
+       needs.stage-6.outputs.finished == 'true' ||
+       needs.stage-7.outputs.finished == 'true' ||
+       needs.stage-8.outputs.finished == 'true')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Guard - only the NAVYA repository may publish
+        run: |
+          test "${{ github.repository }}" = "dev-marufbillah/chromium" \
+            || { echo "refusing to publish for ${{ github.repository }}"; exit 1; }
+
+      - name: Download the verified installer
+        uses: actions/download-artifact@v4
+        with:
+          name: navya-installer
+          path: dist
+
+      - name: Inspect the artifact
+        run: |
+          set -euo pipefail
+          ls -l dist
+          exe=dist/NAVYA-Browser-Setup-x64.exe
+          test -f "$exe" || { echo "installer missing"; exit 1; }
+          size=$(stat -c%s "$exe")
+          echo "size: $size bytes"
+          test "$size" -gt 52428800 || { echo "installer smaller than 50 MB"; exit 1; }
+          file "$exe"
+          # The site's matcher must recognise this exact name.
+          echo "NAVYA-Browser-Setup-x64.exe" | grep -qiE 'navya.*setup[-_ ]?x64.*\.exe$'
+          echo "artifact OK"
+
+      - name: Verify the recorded checksum matches
+        run: |
+          set -euo pipefail
+          cd dist
+          recorded=$(node -e 'console.log(require("./build-info.json").sha256)')
+          actual=$(sha256sum NAVYA-Browser-Setup-x64.exe | cut -d' ' -f1)
+          echo "recorded: $recorded"
+          echo "actual:   $actual"
+          test "$recorded" = "$actual" || { echo "checksum mismatch"; exit 1; }
+          echo "SHA256=$actual" >> "$GITHUB_ENV"
+          echo "SIZE=$(( $(stat -c%s NAVYA-Browser-Setup-x64.exe) / 1048576 ))" >> "$GITHUB_ENV"
+
+      - name: Compose release notes
+        if: ${{ inputs.publish_release }}
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("fs");
+            const i = require("./dist/build-info.json");
+            const mb = (i.sizeBytes / 1048576).toFixed(1);
+            const extra = process.env.EXTRA || "";
+            const md = [
+              "# NAVYA Browser v1.0.0",
+              "",
+              "The first public release of NAVYA Browser — a real Chromium-based desktop",
+              "browser built from Chromium source at `" + i.chromiumRevision + "`, branded as NAVYA.",
+              "",
+              "## Download",
+              "",
+              "| file | size | SHA-256 |",
+              "| --- | --- | --- |",
+              "| `NAVYA-Browser-Setup-x64.exe` | " + mb + " MB | `" + i.sha256 + "` |",
+              "",
+              "## System requirements",
+              "",
+              "- Windows 10 or Windows 11, 64-bit (x64)",
+              "- 4 GB RAM minimum, 8 GB recommended",
+              "- 500 MB free disk space",
+              "",
+              "## Install",
+              "",
+              "1. Download `NAVYA-Browser-Setup-x64.exe`.",
+              "2. Run it. NAVYA Browser installs and adds a Start Menu shortcut.",
+              "3. NAVYA Browser opens when the installer finishes.",
+              "",
+              "## Verify the download",
+              "",
+              "```",
+              "Get-FileHash .\\NAVYA-Browser-Setup-x64.exe -Algorithm SHA256",
+              "```",
+              "Compare the output with the SHA-256 above.",
+              "",
+              "## Uninstall",
+              "",
+              "Settings → Apps → Installed apps → NAVYA Browser → Uninstall.",
+              "",
+              "## Build provenance",
+              "",
+              "- product version: `" + i.version + "`",
+              "- Chromium revision: `" + i.chromiumRevision + "`",
+              "- built: `" + i.builtAtUtc + "`",
+              "- profile: " + i.buildProfile,
+              "- source: Chromium, unmodified except the NAVYA branding layer",
+              "- verified before publishing: installed, launched, rendered a page, and",
+              "  uninstalled successfully on the build runner",
+              extra ? "\n---\n\n" + extra : ""
+            ].join("\n");
+            fs.writeFileSync("dist/RELEASE-NOTES.md", md);
+            console.log(md);
+          '
+        env:
+          EXTRA: ${{ inputs.release_notes_extra }}
+
+      - name: Create the draft release
+        if: ${{ inputs.publish_release }}
+        id: draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag=v1.0.0
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "release $tag already exists - not overwriting it"
+            exit 1
+          fi
+          gh release create "$tag" \
+            dist/NAVYA-Browser-Setup-x64.exe \
+            dist/NAVYA-Browser-Setup-x64.exe.sha256 \
+            dist/build-info.json \
+            --draft \
+            --title "NAVYA Browser v1.0.0" \
+            --notes-file dist/RELEASE-NOTES.md
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Confirm the uploaded asset is complete
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${{ steps.draft.outputs.tag }}"
+          size=$(gh release view "$tag" --json assets --jq '.assets[] | select(.name=="NAVYA-Browser-Setup-x64.exe") | .size')
+          echo "uploaded asset size: $size"
+          test -n "$size" && test "$size" -gt 52428800 || { echo "asset missing or truncated"; exit 1; }
+
+      - name: Publish the release
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${{ steps.draft.outputs.tag }}"
+          gh release edit "$tag" --draft=false --latest
+          gh release view "$tag" --json url,tagName,isDraft,isLatest
+
+      - name: Note when publishing was skipped
+        if: ${{ !inputs.publish_release }}
+        run: echo "publish_release=false - the installer was built and verified but not released." >> "$GITHUB_STEP_SUMMARY"

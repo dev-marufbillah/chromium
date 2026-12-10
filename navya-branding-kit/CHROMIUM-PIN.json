@@ -1,0 +1,24 @@
+{
+  "description": "Branding patch is verified against this exact Chromium commit. Build with this revision for reproducible output.",
+  "repository": "https://github.com/dev-marufbillah/chromium",
+  "chromiumCommit": "835957c06b5fd5c17108958559cd91114085f2f4",
+  "commitDate": "2026-12-10T16:10:37Z",
+  "verifiedAt": "2026-12-10T21:00:00Z",
+  "verification": "every anchor file below was sha256-compared against the same path at chromiumCommit: all MATCH",
+  "anchorFiles": {
+    "chrome/app/theme/chromium/BRANDING": "15ac20cb8744ebac0815961059231baefa71fd4ed3023cb2094aaf8a34ae423b",
+    "chrome/app/chromium_strings.grd": "ffad3d5611d591d957da90a92b7730987a65a5a6ee3a7efdb68e60ea6c36ebf2",
+    "chrome/browser/themes/theme_properties.cc": "29a3bf13c34d6803ef2e1584295a8e9a27cccf8bf0e31d59d6084f691a8c132b",
+    "chrome/browser/themes/browser_theme_pack.cc": "d8d17460758b75178a1c94bfaf3ed2c642af3e01faa7b446c6771fdb4401936f",
+    "chrome/install_static/chromium_install_modes.h": "f1e173ce85627969b995e1844a9260d31aef8f4b27ccdca9ac728b60c4f23cd1"
+  },
+  "brandingAssets": {
+    "navya-128.png": "b82689c4f62677a3ebd533a6e8068dd138761cd069c92be3c3bf6a40d508241a",
+    "navya-16.png": "5bb34e623367b16794f6101fd25a42f3a1c79e751310d295ac9b8ed4b5eb5bda",
+    "navya-24.png": "65cb941b56953a7445775e2e81f6a671de686d862a427c61b17583de7859e2c1",
+    "navya-256.png": "6854f6b963f1f79615652d0ca76b5cbf0076d0568d9b9e87301976c7fc991678",
+    "navya-32.png": "16bd2c94102b098804f48c95a5a78f9c8208951e7f4d92e91845ab37175e4a7f",
+    "navya-64.png": "017458d89ac6a28cd8941e7bc5b224a338e237ac687339bd16b5c2bca2a97406",
+    "navya.ico": "d8ae19055bf0f1ac2b0b6f32a198dd9930f88eefafc668dfe31608d90a46c719"
+  }
+}

@@ -1,0 +1,413 @@
+# NAVYA Browser - Windows x64 staged Chromium build
+#
+# Called by build-navya-windows.yml. One invocation compiles for a fixed time
+# budget, then uploads the whole build tree (sources + out/) as an artifact for
+# the next stage. That is how a ~100 GB Chromium build fits into 6-hour jobs on
+# GitHub-hosted Windows runners - it is not a restart, it continues.
+#
+# Everything runs on windows-latest (free for public repos): Visual Studio 2026
+# and a D: drive with ~147 GB free.
+name: Build stage
+
+on:
+  workflow_call:
+    inputs:
+      stage:
+        required: true
+        type: number
+      previous:
+        required: true
+        type: number
+      chromium_revision:
+        required: false
+        type: string
+        default: ""
+    outputs:
+      finished:
+        description: "'true' when mini_installer finished in this stage; 'false' = needs another stage"
+        value: ${{ jobs.build.outputs.finished }}
+
+env:
+  DEPOT_TOOLS_WIN_TOOLCHAIN: 0
+  GCLIENT_SUPPRESS_GIT_VERSION_WARNING: 1
+  # Short root: Chromium paths are long, and D: is the drive with space.
+  ROOT: D:\c
+  # Interrupt the compile this many minutes after job start, leaving enough
+  # time to archive and upload the tree before the 6-hour job limit.
+  BUILD_DEADLINE_MINUTES: 235
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 355
+    outputs:
+      finished: ${{ steps.build.outputs.finished }}
+
+    steps:
+      - name: Record job start and disk
+        shell: powershell
+        run: |
+          "JOB_START=$((Get-Date).ToUniversalTime().ToString('o'))" | Out-File -Append $env:GITHUB_ENV -Encoding ascii
+          Get-Volume | Where-Object DriveLetter |
+            Format-Table DriveLetter, FileSystemLabel,
+              @{n = 'FreeGB'; e = { [math]::Round($_.SizeRemaining / 1GB, 1) } } | Out-String | Write-Host
+
+      - name: Checkout branding kit
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Git settings for a Chromium checkout
+        shell: powershell
+        run: |
+          git config --global core.longpaths true
+          git config --global core.autocrlf false
+          git config --global core.fscache true
+          git config --global gc.auto 256
+          git config --global advice.detachedHead false
+
+      - name: Install depot_tools
+        shell: powershell
+        run: |
+          if (-not (Test-Path "C:\depot_tools\gclient.bat")) {
+            git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git C:\depot_tools
+          }
+          "C:\depot_tools" | Out-File -Append $env:GITHUB_PATH -Encoding ascii
+          $env:Path = "C:\depot_tools;$env:Path"
+          cmd /c "gclient --version"
+
+      - name: Verify Visual Studio 2026 and the Windows 11 SDK
+        shell: powershell
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion
+          Write-Host "Visual Studio: $vs"
+          $major = [int]($vs.Split('.')[0])
+          if ($major -lt 18) { throw "Chromium requires VS 2026 (>=18.0.0); this runner has $vs." }
+
+          $sdkInc = "${env:ProgramFiles(x86)}\Windows Kits\10\Include"
+          Get-ChildItem $sdkInc -ErrorAction SilentlyContinue | Select-Object Name | Out-String | Write-Host
+          # Chromium requires Windows 11 SDK 10.0.28000.2270.
+          $have = Get-ChildItem $sdkInc -Filter "10.0.28000.0" -ErrorAction SilentlyContinue
+          if (-not $have) {
+            Write-Host "Windows SDK 10.0.28000 not present; installing it."
+            # winget's silent install of this package is unreliable, so download
+            # the official installer and run it directly.
+            winget download --id Microsoft.WindowsSDK.10.0.28000 --source winget -d D:\sdk `
+              --accept-package-agreements --accept-source-agreements --disable-interactivity
+            $setup = Get-ChildItem D:\sdk -Filter *.exe -Recurse | Select-Object -First 1
+            if (-not $setup) { throw "SDK installer download failed" }
+            $p = Start-Process -FilePath $setup.FullName `
+              -ArgumentList '/features', '+', '/quiet', '/norestart', '/log', 'D:\sdk\install.log' -Wait -PassThru
+            Write-Host "SDK installer exit: $($p.ExitCode)"
+          }
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Windows Kits\10\Include\10.0.28000.0\um")) {
+            throw "Windows SDK 10.0.28000.0 is not installed and could not be added."
+          }
+          Write-Host "toolchain OK"
+
+      # ---------------------------------------------------------------- state
+      # Stage 1 first tries to resume from the most recent tree any earlier run
+      # uploaded, as long as it was built from the same Chromium commit. That
+      # makes a re-run continue instead of starting over.
+      - name: Resume from an earlier run's tree
+        id: resume
+        if: inputs.stage == 1
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          "restored=false" | Out-File -Append $env:GITHUB_OUTPUT -Encoding ascii
+          try {
+            $pin = Get-Content "$env:GITHUB_WORKSPACE\repo\navya-branding-kit\CHROMIUM-PIN.json" -Raw | ConvertFrom-Json
+            $want = if ("${{ inputs.chromium_revision }}" -ne "") { "${{ inputs.chromium_revision }}" } else { $pin.chromiumCommit }
+
+            $artifacts = gh api "repos/$env:GITHUB_REPOSITORY/actions/artifacts?per_page=100" --jq '[.artifacts[] | {id, name, expired, created_at, run_id: .workflow_run.id}]' | ConvertFrom-Json
+            $pick = $artifacts |
+              Where-Object { $_.name -like 'build-state-*' -and -not $_.expired -and "$($_.run_id)" -ne "$env:GITHUB_RUN_ID" } |
+              Sort-Object created_at -Descending | Select-Object -First 1
+            if (-not $pick) { throw "no earlier build state" }
+
+            Write-Host "restoring artifact $($pick.name) from run $($pick.run_id)"
+            gh run download $pick.run_id --repo $env:GITHUB_REPOSITORY -n $pick.name -D D:\state
+            if ($LASTEXITCODE -ne 0) { throw "download failed" }
+
+            New-Item -ItemType Directory -Force $env:ROOT | Out-Null
+            7z x D:\state\state.7z "-o$env:ROOT" -y -bso0 -bsp0
+            if ($LASTEXITCODE -gt 1) { throw "extract failed" }
+            Remove-Item -Recurse -Force D:\state -ErrorAction SilentlyContinue
+
+            if (-not (Test-Path "$env:ROOT\cache_commit.txt")) { throw "no cache_commit.txt in the tree" }
+            $cached = (Get-Content "$env:ROOT\cache_commit.txt" -Raw).Trim()
+            if ($cached -ne $want) { throw "cached tree is for $cached, need $want" }
+
+            "restored=true" | Out-File -Append $env:GITHUB_OUTPUT -Encoding ascii
+            Write-Host "resumed the build tree for $cached"
+          }
+          catch {
+            Write-Host "starting fresh: $_"
+            foreach ($p in $env:ROOT, 'D:\state') {
+              if (Test-Path $p) { cmd /c "rmdir /s /q `"$p`"" }
+            }
+          }
+
+      - name: Fetch Chromium at the pinned revision
+        if: inputs.stage == 1 && steps.resume.outputs.restored != 'true'
+        shell: powershell
+        run: |
+          $pin = Get-Content "$env:GITHUB_WORKSPACE\repo\navya-branding-kit\CHROMIUM-PIN.json" -Raw | ConvertFrom-Json
+          $commit = if ("${{ inputs.chromium_revision }}" -ne "") { "${{ inputs.chromium_revision }}" } else { $pin.chromiumCommit }
+          Write-Host "Chromium commit: $commit"
+
+          New-Item -ItemType Directory -Force $env:ROOT | Out-Null
+          # Fetch the exact commit shallowly from the canonical origin - not from
+          # the fork - so the build is reproducible and upstream stays untouched.
+          cmd /c "cd /d $env:ROOT && git init -q src"
+          Push-Location "$env:ROOT\src"
+          git remote add origin https://chromium.googlesource.com/chromium/src.git
+          git fetch --depth 1 origin $commit
+          if ($LASTEXITCODE -ne 0) { throw "git fetch failed for $commit" }
+          git checkout -q FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { throw "git checkout failed" }
+          Pop-Location
+
+          # .gclient pins the solution to the canonical upstream source.
+          $gclient = (@(
+            'solutions = ['
+            '  {'
+            '    "name": "src",'
+            '    "url": "https://chromium.googlesource.com/chromium/src.git",'
+            '    "managed": False,'
+            '    "custom_deps": {},'
+            '    "custom_vars": {},'
+            '  },'
+            ']'
+          ) -join "`n")
+          Set-Content -Encoding ascii "$env:ROOT\.gclient" $gclient
+
+          cmd /c "cd /d $env:ROOT && gclient sync --no-history -D"
+          if ($LASTEXITCODE -ne 0) { throw "gclient sync failed" }
+
+          # The marker a later run uses to decide whether this tree is reusable.
+          Set-Content -Encoding ascii "$env:ROOT\cache_commit.txt" $commit
+          Write-Host "source ready"
+
+      - name: Apply NAVYA branding
+        if: inputs.stage == 1
+        shell: powershell
+        run: |
+          $src = "$env:ROOT\src"
+          & python "$env:GITHUB_WORKSPACE\repo\navya-branding-kit\apply-branding.py" --chromium-root $src
+          if ($LASTEXITCODE -ne 0) { throw "branding patch failed - refusing to build an unbranded browser" }
+          $b = Get-Content "$src\chrome\app\theme\chromium\BRANDING" -Raw
+          if ($b -notmatch 'PRODUCT_FULLNAME=NAVYA Browser') { throw "BRANDING was not applied" }
+
+          # Record what was patched so a resumed tree is identifiable.
+          New-Item -ItemType Directory -Force "$env:ROOT\applied_branding" | Out-Null
+          Copy-Item "$env:GITHUB_WORKSPACE\repo\navya-branding-kit\*.py" "$env:ROOT\applied_branding" -ErrorAction SilentlyContinue
+          Write-Host "branding applied and verified"
+
+      - name: Restore tree from the previous stage
+        if: inputs.stage > 1
+        uses: actions/download-artifact@v4
+        with:
+          name: build-state-${{ inputs.previous }}
+          path: D:\state
+
+      - name: Unpack the previous stage
+        if: inputs.stage > 1
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Force $env:ROOT | Out-Null
+          7z x D:\state\state.7z "-o$env:ROOT" -y -bso0 -bsp0
+          if ($LASTEXITCODE -gt 1) { throw "extract failed" }
+          Remove-Item -Recurse -Force D:\state -ErrorAction SilentlyContinue
+          Write-Host "tree restored"
+
+      - name: Configure the build
+        if: inputs.stage == 1
+        shell: powershell
+        run: |
+          Push-Location "$env:ROOT\src"
+          New-Item -ItemType Directory -Force "out\Release" | Out-Null
+          $gnArgs = @(
+            'is_debug = false'
+            'is_component_build = false'
+            'symbol_level = 0'
+            'blink_symbol_level = 0'
+            'v8_symbol_level = 0'
+            'is_official_build = false'
+            'is_clang = true'
+            'use_thin_lto = false'
+            'chrome_pgo_phase = 0'
+            'target_cpu = "x64"'
+            'enable_nacl = false'
+            'proprietary_codecs = false'
+            'ffmpeg_branding = "Chromium"'
+            'enable_widevine = false'
+            'enable_iterator_debugging = false'
+            'treat_warnings_as_errors = false'
+            'is_chrome_branded = false'
+            'dcheck_always_on = false'
+          )
+          $argsText = ($gnArgs -join "`r`n")
+          if ((Get-Content "out\Release\args.gn" -Raw -ErrorAction SilentlyContinue) -ne $argsText) {
+            Set-Content -Encoding ascii "out\Release\args.gn" $argsText
+          }
+          $gnArgs | ForEach-Object { Write-Host "  | $_" }
+          cmd /c "gn gen out\Release"
+          if ($LASTEXITCODE -ne 0) { throw "gn gen failed" }
+          Pop-Location
+
+      # ---------------------------------------------------------------- build
+      - name: Compile within the time budget
+        id: build
+        shell: powershell
+        run: |
+          Push-Location "$env:ROOT\src"
+          $deadline = ([datetime]::Parse($env:JOB_START)).ToUniversalTime().AddMinutes([int]$env:BUILD_DEADLINE_MINUTES)
+          $log = "$env:ROOT\build.log"
+
+          # Run the compiler as a background process so it can be stopped at the
+          # deadline with its state intact, instead of being killed by the job
+          # timeout with nothing saved.
+          $p = Start-Process -FilePath cmd -ArgumentList '/c', "autoninja -C out\Release mini_installer > `"$log`" 2>&1" -PassThru -NoNewWindow
+          $null = $p.Handle
+          $tick = 0
+          while (-not $p.HasExited -and (Get-Date).ToUniversalTime() -lt $deadline) {
+            Start-Sleep -Seconds 30
+            $tick++
+            if ($tick % 10 -eq 0 -and (Test-Path $log)) { Get-Content $log -Tail 2 }
+          }
+
+          if (-not $p.HasExited) {
+            Write-Host "time budget reached - interrupting so the tree can be saved"
+            taskkill /PID $p.Id /T /F 2>$null | Out-Null
+            foreach ($name in 'siso.exe', 'ninja.exe', 'clang-cl.exe', 'lld-link.exe') { taskkill /IM $name /F 2>$null | Out-Null }
+            Start-Sleep -Seconds 15
+            "finished=false" | Out-File -Append $env:GITHUB_OUTPUT -Encoding ascii
+            Pop-Location
+            exit 0
+          }
+
+          $p.WaitForExit()
+          if ($p.ExitCode -ne 0) {
+            Write-Host "build FAILED (exit $($p.ExitCode))"
+            Select-String -Path $log -Pattern 'error:|FAILED:' -Context 0, 10 |
+              Select-Object -First 40 | ForEach-Object { Write-Host $_.ToString() -ForegroundColor Red }
+            Get-Content $log -Tail 80 | ForEach-Object { Write-Host $_ -ForegroundColor Red }
+            "finished=failed" | Out-File -Append $env:GITHUB_OUTPUT -Encoding ascii
+            Pop-Location
+            exit 1
+          }
+          "finished=true" | Out-File -Append $env:GITHUB_OUTPUT -Encoding ascii
+          Pop-Location
+          Write-Host "compile complete"
+
+      - name: Summarise failures
+        if: always() && steps.build.outputs.finished == 'failed'
+        shell: powershell
+        run: |
+          @(
+            "### Build failed",
+            "",
+            "The compile step returned a non-zero exit. The last 80 log lines are in the",
+            "step above; the complete log is attached as the ``build-log`` artifact.",
+            "",
+            "Common causes:",
+            "- Windows SDK 10.0.28000 missing -> the toolchain step must succeed",
+            "- an anchor mismatch from ``apply-branding.py`` -> the Chromium pin moved a line",
+            "- out of disk on ``D:`` -> check the first step's volume table"
+          ) | Out-File -Append $env:GITHUB_STEP_SUMMARY -Encoding utf8
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ inputs.stage }}
+          path: D:\c\build.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      # ---------------------------------------------------------------- output
+      - name: Collect the installer
+        if: steps.build.outputs.finished == 'true'
+        shell: powershell
+        run: |
+          $out = "$env:ROOT\src\out\Release"
+          $candidates = @()
+          $candidates += Get-ChildItem $out -Filter "mini_installer.exe" -File -ErrorAction SilentlyContinue
+          $candidates += Get-ChildItem "$out\mini_installer" -Filter "*.exe" -Recurse -ErrorAction SilentlyContinue
+          $built = $candidates | Sort-Object Length -Descending | Select-Object -First 1
+          if (-not $built) { throw "mini_installer.exe was not produced" }
+          if ($built.Length -lt 50MB) { throw "$($built.Name) is only $([math]::Round($built.Length/1MB,1)) MB" }
+
+          New-Item -ItemType Directory -Force D:\pkg | Out-Null
+          $installer = "D:\pkg\NAVYA-Browser-Setup-x64.exe"
+          Copy-Item $built.FullName $installer -Force
+          $hash = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          $size = (Get-Item $installer).Length
+          Set-Content -Encoding ascii "$installer.sha256" "$hash  NAVYA-Browser-Setup-x64.exe"
+
+          $version = ((( Get-Content "$env:ROOT\src\chrome\VERSION") | Where-Object { $_ -match '^(MAJOR|MINOR|BUILD|PATCH)=' }) -replace '^[A-Z]+=', '') -join '.'
+          $info = [ordered]@{
+            product          = "NAVYA Browser"
+            platform         = "windows"
+            arch             = "x64"
+            version          = $version
+            tag              = "v1.0.0"
+            chromiumRevision = (Get-Content "$env:ROOT\cache_commit.txt" -Raw).Trim()
+            builtAtUtc       = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            installer        = "NAVYA-Browser-Setup-x64.exe"
+            sizeBytes        = $size
+            sha256           = $hash
+            buildProfile     = "release (no ThinLTO/PGO)"
+            brandingApplied  = $true
+          }
+          $info | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 D:\pkg\build-info.json
+          Write-Host "installer: $size bytes"
+          Write-Host "sha256:    $hash"
+
+      - name: Verify install, launch, uninstall
+        if: steps.build.outputs.finished == 'true'
+        shell: powershell
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass `
+            -File "$env:GITHUB_WORKSPACE\repo\navya-branding-kit\build\verify-install.ps1" `
+            -Installer "D:\pkg\NAVYA-Browser-Setup-x64.exe"
+          if ($LASTEXITCODE -ne 0) { throw "install verification FAILED - this installer must not be published" }
+
+      - name: Upload the verified installer
+        if: steps.build.outputs.finished == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: navya-installer
+          path: |
+            D:\pkg\NAVYA-Browser-Setup-x64.exe
+            D:\pkg\NAVYA-Browser-Setup-x64.exe.sha256
+            D:\pkg\build-info.json
+          if-no-files-found: error
+          retention-days: 14
+
+      # ---------------------------------------------------------------- state
+      # The tree is saved whatever happened: interrupted hands it to the next
+      # stage, finished/failed leaves it as the resume point for the next run.
+      - name: Archive the build tree
+        if: always() && steps.build.outputs.finished != ''
+        shell: powershell
+        run: |
+          Set-Location $env:ROOT
+          7z a -t7z -mx=1 -mmt=on D:\state.7z src .gclient .gclient_entries cache_commit.txt applied_branding "-xr!.git" -bso0 -bsp0
+          if ($LASTEXITCODE -gt 1) { throw "archiving the tree failed" }
+          Write-Host ("{0:N1} GB" -f ((Get-Item D:\state.7z).Length / 1GB))
+          # 7z exits 1 for warnings (dangling symlinks); that is not a failure.
+          exit 0
+
+      - name: Upload the build tree
+        if: always() && steps.build.outputs.finished != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-state-${{ inputs.stage }}
+          path: D:\state.7z
+          compression-level: 0
+          retention-days: 5
