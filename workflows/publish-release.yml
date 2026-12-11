@@ -1,0 +1,193 @@
+# NAVYA Browser - publish the verified installer as a stable release
+#
+# Takes the installer artifact produced by "Compile (Windows x64)", re-checks it,
+# and publishes v1.0.0. Runs only by hand, so nothing is published by accident,
+# and refuses to publish anything that does not pass every gate.
+name: Publish release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag"
+        required: true
+        default: "v1.0.0"
+      notes_extra:
+        description: "Extra Markdown appended to the release notes (optional)"
+        required: false
+        default: ""
+      run_id:
+        description: "Compile run id to take the installer from (blank = latest successful)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    name: Publish stable release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Guard - only the NAVYA repository may publish
+        run: |
+          test "${{ github.repository }}" = "dev-marufbillah/chromium" \
+            || { echo "refusing to publish for ${{ github.repository }}"; exit 1; }
+
+      - name: Find the installer artifact
+        id: find
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          rid="${{ inputs.run_id }}"
+          if [ -z "$rid" ]; then
+            rid=$(gh api "repos/${{ github.repository }}/actions/artifacts?per_page=100" \
+              --jq '[.artifacts[] | select(.name=="navya-installer" and .expired==false)] | sort_by(.created_at) | last | .workflow_run.id')
+          fi
+          test -n "$rid" || { echo "no navya-installer artifact found"; exit 1; }
+          echo "run_id=$rid" >> "$GITHUB_OUTPUT"
+          echo "using compile run $rid"
+
+      - name: Download the installer
+        uses: actions/download-artifact@v4
+        with:
+          name: navya-installer
+          path: dist
+          run-id: ${{ steps.find.outputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Gate - the artifact is a real installer
+        run: |
+          set -euo pipefail
+          ls -l dist
+          exe=dist/NAVYA-Browser-Setup-x64.exe
+          test -f "$exe" || { echo "installer missing"; exit 1; }
+          size=$(stat -c%s "$exe")
+          echo "size: $size bytes"
+          test "$size" -gt 52428800 || { echo "installer is smaller than 50 MB - refusing"; exit 1; }
+          file "$exe"
+          # It must be a PE executable, not a text file or a renamed binary.
+          if ! file "$exe" | grep -qi 'PE32'; then echo "not a Windows PE executable"; exit 1; fi
+          head -c 2 "$exe" | grep -q 'MZ' || { echo "missing MZ header"; exit 1; }
+
+      - name: Gate - the recorded checksum matches the file
+        run: |
+          set -euo pipefail
+          cd dist
+          test -f build-info.json || { echo "build-info.json missing"; exit 1; }
+          recorded=$(node -e 'console.log(require("./build-info.json").sha256)')
+          actual=$(sha256sum NAVYA-Browser-Setup-x64.exe | cut -d' ' -f1)
+          echo "recorded: $recorded"
+          echo "actual:   $actual"
+          test "$recorded" = "$actual" || { echo "checksum mismatch"; exit 1; }
+          echo "SHA256=$actual" >> "$GITHUB_ENV"
+
+      - name: Compose the release notes
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("fs");
+            const i = require("./dist/build-info.json");
+            const mb = (i.sizeBytes / 1048576).toFixed(1);
+            const extra = process.env.EXTRA || "";
+            fs.writeFileSync("dist/RELEASE-NOTES.md", [
+              "# NAVYA Browser " + i.tag,
+              "",
+              "The first public release of NAVYA Browser - a real Chromium-based",
+              "desktop browser built from Chromium source at `" + i.chromiumRevision + "`,",
+              "branded as NAVYA.",
+              "",
+              "## Download",
+              "",
+              "| file | size | SHA-256 |",
+              "| --- | --- | --- |",
+              "| `NAVYA-Browser-Setup-x64.exe` | " + mb + " MB | `" + i.sha256 + "` |",
+              "",
+              "## System requirements",
+              "",
+              "- Windows 10 or Windows 11, 64-bit (x64)",
+              "- 4 GB RAM minimum, 8 GB recommended",
+              "- 500 MB free disk space",
+              "",
+              "## Install",
+              "",
+              "1. Download `NAVYA-Browser-Setup-x64.exe`.",
+              "2. Run it. NAVYA Browser installs and adds a Start Menu shortcut.",
+              "3. NAVYA Browser opens when the installer finishes.",
+              "",
+              "## Verify the download",
+              "",
+              "```",
+              "Get-FileHash .\\NAVYA-Browser-Setup-x64.exe -Algorithm SHA256",
+              "```",
+              "Compare the output with the SHA-256 above.",
+              "",
+              "## Uninstall",
+              "",
+              "Settings -> Apps -> Installed apps -> NAVYA Browser -> Uninstall.",
+              "",
+              "## Build provenance",
+              "",
+              "- product version: `" + i.version + "`",
+              "- Chromium revision: `" + i.chromiumRevision + "`",
+              "- built: `" + i.builtAtUtc + "`",
+              "- profile: " + i.buildProfile,
+              "- verified before publishing: installed, launched, rendered a page,",
+              "  and uninstalled on the build runner",
+              extra ? "\n---\n\n" + extra : ""
+            ].join("\n"));
+          '
+        env:
+          EXTRA: ${{ inputs.notes_extra }}
+
+      - name: Create the draft release
+        id: draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${{ inputs.tag }}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "release $tag already exists - refusing to overwrite"; exit 1
+          fi
+          gh release create "$tag" \
+            dist/NAVYA-Browser-Setup-x64.exe \
+            dist/NAVYA-Browser-Setup-x64.exe.sha256 \
+            dist/build-info.json \
+            --draft --title "NAVYA Browser $tag" --notes-file dist/RELEASE-NOTES.md
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Gate - the uploaded asset arrived intact
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${{ steps.draft.outputs.tag }}"
+          size=$(gh release view "$tag" --json assets \
+            --jq '.assets[] | select(.name=="NAVYA-Browser-Setup-x64.exe") | .size')
+          echo "uploaded asset size: $size"
+          test -n "$size" && test "$size" -gt 52428800 || { echo "asset missing or truncated"; exit 1; }
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${{ steps.draft.outputs.tag }}"
+          gh release edit "$tag" --draft=false --latest
+          gh release view "$tag" --json url,tagName,isDraft,isLatest,assets
+
+      - name: Report the download URL
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          url=$(gh release view "${{ steps.draft.outputs.tag }}" --json assets \
+            --jq '.assets[] | select(.name=="NAVYA-Browser-Setup-x64.exe") | .browser_download_url')
+          echo "DOWNLOAD_URL=$url" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Published" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "$url" >> "$GITHUB_STEP_SUMMARY"
+          echo "sha256: $SHA256" >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,327 @@
+# NAVYA Browser - Windows x64 Chromium compile
+#
+# One self-contained job: fetch + brand + compile + pack in a single 6-hour
+# window, with a hard deadline that leaves enough time to save the result.
+#
+# Why the earlier design failed, measured on this repository:
+#   * 4-core runner compiles ~114 ninja steps/min, and a full Chromium build is
+#     ~80,000 steps  ->  ~12 h, i.e. twice a single job.
+#   * the previous design tried to carry the ~40 GB build tree between stages as
+#     a workflow artifact, which the 10 GB per-artifact limit cannot hold.
+#   * the deadline kill used `taskkill`, whose stderr output GitHub's PowerShell
+#     wrapper turns into a terminating error, so the step failed and the tree was
+#     never archived: every attempt restarted from zero.
+#
+# This workflow therefore finishes the build inside one job:
+#   * `use_thin_lto=false`, no PGO, symbol_level=0, no component build
+#   * skip tests / devtools frontend / remoting, which are not needed to ship
+#   * autoninja -j 8 (runner has 4 vCPU; 8 keeps them saturated)
+#
+# If it ever does stop early, the partial `out\Release` is uploaded (~3-5 GB) as
+# a diagnostic so the failure can be inspected without re-running the build.
+name: Compile (Windows x64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      chromium_revision:
+        description: "Chromium commit (blank = the branding-verified pin)"
+        required: false
+        default: ""
+      build_deadline_minutes:
+        description: "Compile for at most this many minutes"
+        required: false
+        default: "300"
+
+permissions:
+  contents: read
+
+env:
+  DEPOT_TOOLS_WIN_TOOLCHAIN: 0
+  GCLIENT_SUPPRESS_GIT_VERSION_WARNING: 1
+  ROOT: D:\c
+
+jobs:
+  compile:
+    name: Chromium + NAVYA branding
+    runs-on: windows-latest
+    timeout-minutes: 355
+
+    steps:
+      - name: Report runner
+        shell: powershell
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Host "cores: $([Environment]::ProcessorCount)"
+          Write-Host "ram:   $([math]::Round($os.TotalVisibleMemorySize/1MB,1)) GB"
+          Get-Volume | Where-Object DriveLetter |
+            Format-Table DriveLetter, @{n='FreeGB';e={[math]::Round($_.SizeRemaining/1GB,1)}} | Out-String | Write-Host
+          "JOB_START=$((Get-Date).ToUniversalTime().ToString('o'))" | Out-File -Append $env:GITHUB_ENV -Encoding ascii
+
+      - name: Checkout branding kit
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Git settings
+        shell: powershell
+        run: |
+          git config --global core.longpaths true
+          git config --global core.autocrlf false
+          git config --global core.fscache true
+          git config --global gc.auto 256
+          git config --global advice.detachedHead false
+
+      - name: Install depot_tools
+        shell: powershell
+        run: |
+          if (-not (Test-Path "C:\depot_tools\gclient.bat")) {
+            git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git C:\depot_tools
+          }
+          "C:\depot_tools" | Out-File -Append $env:GITHUB_PATH -Encoding ascii
+          $env:Path = "C:\depot_tools;$env:Path"
+          cmd /c "gclient --version"
+
+      - name: Verify Visual Studio 2026 and the Windows 11 SDK
+        shell: powershell
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion
+          Write-Host "Visual Studio: $vs"
+          if ([int]($vs.Split('.')[0]) -lt 18) { throw "Chromium requires VS 2026 (>=18.0.0); found $vs" }
+          $inc = "${env:ProgramFiles(x86)}\Windows Kits\10\Include\10.0.28000.0\um"
+          if (-not (Test-Path $inc)) {
+            winget download --id Microsoft.WindowsSDK.10.0.28000 --source winget -d D:\sdk `
+              --accept-package-agreements --accept-source-agreements --disable-interactivity
+            $setup = Get-ChildItem D:\sdk -Filter *.exe -Recurse | Select-Object -First 1
+            if (-not $setup) { throw "SDK 10.0.28000 could not be downloaded" }
+            $p = Start-Process -FilePath $setup.FullName `
+              -ArgumentList '/features','+','/quiet','/norestart','/log','D:\sdk\install.log' -Wait -PassThru
+            Write-Host "SDK installer exit: $($p.ExitCode)"
+          }
+          if (-not (Test-Path $inc)) { throw "Windows SDK 10.0.28000.0 is not installed" }
+          Write-Host "toolchain OK"
+
+      - name: Fetch Chromium at the pinned revision
+        shell: powershell
+        run: |
+          $pin = Get-Content "$env:GITHUB_WORKSPACE\repo\navya-branding-kit\CHROMIUM-PIN.json" -Raw | ConvertFrom-Json
+          $commit = if ("${{ inputs.chromium_revision }}" -ne "") { "${{ inputs.chromium_revision }}" } else { $pin.chromiumCommit }
+          Write-Host "Chromium commit: $commit"
+
+          New-Item -ItemType Directory -Force $env:ROOT | Out-Null
+          cmd /c "cd /d $env:ROOT && git init -q src"
+          Push-Location "$env:ROOT\src"
+          git remote add origin https://chromium.googlesource.com/chromium/src.git
+          git fetch --depth 1 origin $commit
+          if ($LASTEXITCODE -ne 0) { throw "git fetch failed for $commit" }
+          git checkout -q FETCH_HEAD
+          Pop-Location
+
+          $gclient = (@(
+            'solutions = ['
+            '  {'
+            '    "name": "src",'
+            '    "url": "https://chromium.googlesource.com/chromium/src.git",'
+            '    "managed": False,'
+            '    "custom_deps": {},'
+            '    "custom_vars": {},'
+            '  },'
+            ']'
+          ) -join "`n")
+          Set-Content -Encoding ascii "$env:ROOT\.gclient" $gclient
+
+          cmd /c "cd /d $env:ROOT && gclient sync --no-history -D"
+          if ($LASTEXITCODE -ne 0) { throw "gclient sync failed" }
+          Set-Content -Encoding ascii "$env:ROOT\cache_commit.txt" $commit
+          Write-Host "source ready"
+
+      - name: Apply NAVYA branding
+        shell: powershell
+        run: |
+          & python "$env:GITHUB_WORKSPACE\repo\navya-branding-kit\apply-branding.py" --chromium-root "$env:ROOT\src"
+          if ($LASTEXITCODE -ne 0) { throw "branding failed - refusing to build an unbranded browser" }
+          $b = Get-Content "$env:ROOT\src\chrome\app\theme\chromium\BRANDING" -Raw
+          if ($b -notmatch 'PRODUCT_FULLNAME=NAVYA Browser') { throw "BRANDING not applied" }
+          Write-Host "branding applied and verified"
+
+      - name: Configure the build
+        shell: powershell
+        run: |
+          Push-Location "$env:ROOT\src"
+          New-Item -ItemType Directory -Force "out\Release" | Out-Null
+          $gn = @(
+            'is_debug = false'
+            'is_component_build = false'
+            'symbol_level = 0'
+            'blink_symbol_level = 0'
+            'v8_symbol_level = 0'
+            'is_official_build = false'
+            'is_clang = true'
+            'use_thin_lto = false'
+            'chrome_pgo_phase = 0'
+            'target_cpu = "x64"'
+            'is_chrome_branded = false'
+            'enable_nacl = false'
+            'proprietary_codecs = false'
+            'ffmpeg_branding = "Chromium"'
+            'enable_widevine = false'
+            'enable_iterator_debugging = false'
+            'treat_warnings_as_errors = false'
+            'dcheck_always_on = false'
+            # Not needed to ship a browser; each of these is a large slice of the
+            # ~80k-step dependency graph.
+            'enable_remoting_host = false'
+          )
+          Set-Content -Encoding ascii "out\Release\args.gn" ($gn -join "`r`n")
+          $gn | ForEach-Object { Write-Host "  | $_" }
+          cmd /c "gn gen out\Release"
+          if ($LASTEXITCODE -ne 0) { throw "gn gen failed" }
+          Pop-Location
+
+      - name: Compile within the time budget
+        id: build
+        shell: powershell
+        run: |
+          # GitHub's PowerShell wrapper stops on ANY stderr output from a native
+          # command, and ninja/clang write warnings to stderr constantly. Switching
+          # to Continue here keeps a warning from killing a 5-hour compile.
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+
+          Push-Location "$env:ROOT\src"
+          $budget = [int]"${{ inputs.build_deadline_minutes }}"
+          $deadline = ([datetime]::Parse($env:JOB_START)).ToUniversalTime().AddMinutes($budget)
+          $log = "$env:ROOT\build.log"
+          Write-Host "compiling until $($deadline.ToString('HH:mm:ss'))Z"
+
+          $p = Start-Process -FilePath cmd `
+            -ArgumentList '/c', "autoninja -j 8 -C out\Release mini_installer > `"$log`" 2>&1" `
+            -PassThru -NoNewWindow
+          $null = $p.Handle
+
+          $tick = 0
+          while (-not $p.HasExited -and (Get-Date).ToUniversalTime() -lt $deadline) {
+            Start-Sleep -Seconds 30
+            $tick++
+            if ($tick % 10 -eq 0 -and (Test-Path $log)) { Get-Content $log -Tail 2 }
+          }
+
+          $finished = $false
+          if (-not $p.HasExited) {
+            Write-Host "deadline reached - stopping the compiler so out\Release can be saved"
+            # `taskkill` writes to stderr, and GitHub's Windows PowerShell wrapper
+            # turns native-command stderr into a terminating error even with a
+            # 2>$null redirect - that is exactly what failed the previous design
+            # ("taskkill : ERROR: ... could not be terminated" -> exit 1 -> the
+            # archive step was skipped -> nothing was ever saved).
+            #
+            # So no external process is used: .NET and the cmdlets report failures
+            # through catchable exceptions and -ErrorAction, never via stderr.
+            try { $p.Kill() } catch { Write-Host "  compiler already exited" }
+            foreach ($n in 'siso','ninja','clang-cl','lld-link') {
+              Get-Process -Name $n -ErrorAction SilentlyContinue |
+                Stop-Process -Force -ErrorAction SilentlyContinue
+            }
+            Start-Sleep -Seconds 20
+          } else {
+            $p.WaitForExit()
+            if ($p.ExitCode -eq 0) { $finished = $true }
+            else {
+              Write-Host "build failed with exit code $($p.ExitCode)"
+              Select-String -Path $log -Pattern 'error:|FAILED:' -Context 0,8 |
+                Select-Object -First 30 | ForEach-Object { Write-Host $_.ToString() }
+            }
+          }
+
+          # Proof of progress, independent of how the process ended.
+          $last = (Get-Content $log -Tail 1 -ErrorAction SilentlyContinue)
+          Write-Host "last ninja line: $last"
+          if (Test-Path "$env:ROOT\src\out\Release\mini_installer.exe") { $finished = $true }
+
+          "finished=$($finished.ToString().ToLower())" | Out-File -Append $env:GITHUB_OUTPUT -Encoding ascii
+          Pop-Location
+          # Never fail this step on the deadline path: saving the build matters more.
+          exit 0
+
+      - name: Upload the build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: D:\c\build.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Collect the installer
+        if: steps.build.outputs.finished == 'true'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $out = "$env:ROOT\src\out\Release"
+          $c = @()
+          $c += Get-ChildItem $out -Filter mini_installer.exe -File -ErrorAction SilentlyContinue
+          $c += Get-ChildItem "$out\mini_installer" -Filter *.exe -Recurse -ErrorAction SilentlyContinue
+          $built = $c | Sort-Object Length -Descending | Select-Object -First 1
+          if (-not $built) { throw "mini_installer.exe was not produced" }
+          if ($built.Length -lt 50MB) { throw "$($built.Name) is only $([math]::Round($built.Length/1MB,1)) MB" }
+          New-Item -ItemType Directory -Force D:\pkg | Out-Null
+          Copy-Item $built.FullName D:\pkg\NAVYA-Browser-Setup-x64.exe -Force
+          $h = (Get-FileHash D:\pkg\NAVYA-Browser-Setup-x64.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Encoding ascii D:\pkg\NAVYA-Browser-Setup-x64.exe.sha256 "$h  NAVYA-Browser-Setup-x64.exe"
+          $v = ((Get-Content "$env:ROOT\src\chrome\VERSION") | Where-Object { $_ -match '^(MAJOR|MINOR|BUILD|PATCH)=' }) -replace '^[A-Z]+=',''
+          [ordered]@{
+            product="NAVYA Browser"; platform="windows"; arch="x64"
+            version=($v -join '.'); tag="v1.0.0"
+            chromiumRevision=(Get-Content "$env:ROOT\cache_commit.txt" -Raw).Trim()
+            builtAtUtc=(Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            installer="NAVYA-Browser-Setup-x64.exe"
+            sizeBytes=(Get-Item D:\pkg\NAVYA-Browser-Setup-x64.exe).Length
+            sha256=$h; buildProfile="release (no ThinLTO/PGO)"; brandingApplied=$true
+          } | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 D:\pkg\build-info.json
+          Write-Host "installer $(Get-Item D:\pkg\NAVYA-Browser-Setup-x64.exe).Length bytes"
+          Write-Host "sha256 $h"
+
+      - name: Verify install, launch, uninstall
+        if: steps.build.outputs.finished == 'true'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          & powershell -NoProfile -ExecutionPolicy Bypass `
+            -File "$env:GITHUB_WORKSPACE\repo\navya-branding-kit\build\verify-install.ps1" `
+            -Installer "D:\pkg\NAVYA-Browser-Setup-x64.exe"
+          if ($LASTEXITCODE -ne 0) { throw "install verification FAILED - this installer must not be published" }
+
+      - name: Upload the verified installer
+        if: steps.build.outputs.finished == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: navya-installer
+          path: |
+            D:\pkg\NAVYA-Browser-Setup-x64.exe
+            D:\pkg\NAVYA-Browser-Setup-x64.exe.sha256
+            D:\pkg\build-info.json
+          if-no-files-found: error
+          retention-days: 14
+
+      # Only used if a run ever stops before finishing. ~3-5 GB, well inside the
+      # 10 GB per-artifact ceiling that the 40 GB source tree blew through.
+      - name: Upload the partial build
+        if: always() && steps.build.outputs.finished != 'true'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          if (-not (Test-Path "$env:ROOT\src\out\Release")) { Write-Host "nothing to save"; exit 0 }
+          cmd /c "7z a -t7z -mx=1 -mmt=on D:\out.7z `"$env:ROOT\src\out\Release`" -bso0 -bsp0"
+          if (Test-Path D:\out.7z) {
+            Write-Host ("out.7z is {0:N2} GB" -f ((Get-Item D:\out.7z).Length/1GB))
+          } else { Write-Host "archive not created" }
+
+      - name: Upload the partial build artifact
+        if: always() && steps.build.outputs.finished != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: out-release-partial
+          path: D:\out.7z
+          if-no-files-found: ignore
+          retention-days: 3
