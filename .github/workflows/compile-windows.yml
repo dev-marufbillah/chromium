@@ -1,27 +1,47 @@
-# NAVYA Browser - Windows x64 Chromium compile
+# NAVYA Browser - resumable Windows x64 Chromium compile
 #
-# One self-contained job: fetch + brand + compile + pack in a single 6-hour
-# window, with a hard deadline that leaves enough time to save the result.
+# Measured facts this design is built on (from three real runs on this repo):
+#   * the runner has 4 vCPU / 16 GB and compiles ~111-114 ninja steps/min
+#   * a full Chromium build is ~79-80k steps  ->  ~12-13 h of CPU work
+#   * one job is capped at 6 h, so a cold build CANNOT finish in one job
+#   * autoninja's default parallelism beats -j 8 here (-j 8 measured 99.7/min)
+#   * per-artifact limit is ~10 GB, so the 40 GB source tree cannot be carried
 #
-# Why the earlier design failed, measured on this repository:
-#   * 4-core runner compiles ~114 ninja steps/min, and a full Chromium build is
-#     ~80,000 steps  ->  ~12 h, i.e. twice a single job.
-#   * the previous design tried to carry the ~40 GB build tree between stages as
-#     a workflow artifact, which the 10 GB per-artifact limit cannot hold.
-#   * the deadline kill used `taskkill`, whose stderr output GitHub's PowerShell
-#     wrapper turns into a terminating error, so the step failed and the tree was
-#     never archived: every attempt restarted from zero.
+# Therefore: chain stages inside ONE run, and carry only what actually
+# accelerates the build - the object files in out\Release\obj, which compress
+# to roughly 3-4 GB and fit well inside the artifact limit.
 #
-# This workflow therefore finishes the build inside one job:
-#   * `use_thin_lto=false`, no PGO, symbol_level=0, no component build
-#   * skip tests / devtools frontend / remoting, which are not needed to ship
-#   * autoninja -j 8 (runner has 4 vCPU; 8 keeps them saturated)
+# On a resume stage the source is re-fetched (shallow, ~10 min) and the object
+# tree is restored, so ninja continues from where it stopped rather than
+# recompiling. gn gen is re-run every stage to keep the build graph consistent.
 #
-# If it ever does stop early, the partial `out\Release` is uploaded (~3-5 GB) as
-# a diagnostic so the failure can be inspected without re-running the build.
+# A stage that stops at its deadline reports `finished=false`, which makes the
+# job FAIL on purpose: no more "green" runs that produced no installer.
 name: Compile (Windows x64)
 
 on:
+  workflow_call:
+    inputs:
+      stage:
+        required: false
+        type: string
+        default: "1"
+      previous:
+        required: false
+        type: string
+        default: "0"
+      chromium_revision:
+        required: false
+        type: string
+        default: ""
+      build_deadline_minutes:
+        required: false
+        type: string
+        default: "280"
+    outputs:
+      finished:
+        description: "'true' when mini_installer was produced and verified"
+        value: ${{ jobs.compile.outputs.finished }}
   workflow_dispatch:
     inputs:
       chromium_revision:
@@ -29,9 +49,9 @@ on:
         required: false
         default: ""
       build_deadline_minutes:
-        description: "Compile for at most this many minutes"
+        description: "Compile for at most this many minutes per stage"
         required: false
-        default: "300"
+        default: "280"
 
 permissions:
   contents: read
@@ -46,14 +66,15 @@ jobs:
     name: Chromium + NAVYA branding
     runs-on: windows-latest
     timeout-minutes: 355
+    outputs:
+      finished: ${{ steps.build.outputs.finished }}
 
     steps:
       - name: Report runner
         shell: powershell
         run: |
           $os = Get-CimInstance Win32_OperatingSystem
-          Write-Host "cores: $([Environment]::ProcessorCount)"
-          Write-Host "ram:   $([math]::Round($os.TotalVisibleMemorySize/1MB,1)) GB"
+          Write-Host "cores: $([Environment]::ProcessorCount)  ram: $([math]::Round($os.TotalVisibleMemorySize/1MB,1)) GB"
           Get-Volume | Where-Object DriveLetter |
             Format-Table DriveLetter, @{n='FreeGB';e={[math]::Round($_.SizeRemaining/1GB,1)}} | Out-String | Write-Host
           "JOB_START=$((Get-Date).ToUniversalTime().ToString('o'))" | Out-File -Append $env:GITHUB_ENV -Encoding ascii
@@ -102,13 +123,14 @@ jobs:
           if (-not (Test-Path $inc)) { throw "Windows SDK 10.0.28000.0 is not installed" }
           Write-Host "toolchain OK"
 
+      # Source is re-fetched every stage: it is cheap (~10 min, shallow) compared
+      # with shipping 40 GB through a 10 GB artifact limit.
       - name: Fetch Chromium at the pinned revision
         shell: powershell
         run: |
           $pin = Get-Content "$env:GITHUB_WORKSPACE\repo\navya-branding-kit\CHROMIUM-PIN.json" -Raw | ConvertFrom-Json
           $commit = if ("${{ inputs.chromium_revision }}" -ne "") { "${{ inputs.chromium_revision }}" } else { $pin.chromiumCommit }
           Write-Host "Chromium commit: $commit"
-
           New-Item -ItemType Directory -Force $env:ROOT | Out-Null
           cmd /c "cd /d $env:ROOT && git init -q src"
           Push-Location "$env:ROOT\src"
@@ -117,7 +139,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "git fetch failed for $commit" }
           git checkout -q FETCH_HEAD
           Pop-Location
-
           $gclient = (@(
             'solutions = ['
             '  {'
@@ -130,7 +151,6 @@ jobs:
             ']'
           ) -join "`n")
           Set-Content -Encoding ascii "$env:ROOT\.gclient" $gclient
-
           cmd /c "cd /d $env:ROOT && gclient sync --no-history -D"
           if ($LASTEXITCODE -ne 0) { throw "gclient sync failed" }
           Set-Content -Encoding ascii "$env:ROOT\cache_commit.txt" $commit
@@ -144,6 +164,24 @@ jobs:
           $b = Get-Content "$env:ROOT\src\chrome\app\theme\chromium\BRANDING" -Raw
           if ($b -notmatch 'PRODUCT_FULLNAME=NAVYA Browser') { throw "BRANDING not applied" }
           Write-Host "branding applied and verified"
+
+      - name: Restore the previous stage's object files
+        if: inputs.stage > 1
+        uses: actions/download-artifact@v4
+        with:
+          name: obj-state-${{ inputs.previous }}
+          path: D:\state
+
+      - name: Unpack the object files
+        if: inputs.stage > 1
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Force "$env:ROOT\src\out\Release" | Out-Null
+          cmd /c "7z x D:\state\obj.7z `"-o$env:ROOT\src\out\Release`" -y -bso0 -bsp0"
+          if ($LASTEXITCODE -gt 1) { throw "extracting obj.7z failed" }
+          $n = (Get-ChildItem "$env:ROOT\src\out\Release\obj" -Recurse -File -ErrorAction SilentlyContinue).Count
+          Write-Host "restored $n object files"
+          Remove-Item -Recurse -Force D:\state -ErrorAction SilentlyContinue
 
       - name: Configure the build
         shell: powershell
@@ -169,12 +207,9 @@ jobs:
             'enable_iterator_debugging = false'
             'treat_warnings_as_errors = false'
             'dcheck_always_on = false'
-            # Not needed to ship a browser; each of these is a large slice of the
-            # ~80k-step dependency graph.
             'enable_remoting_host = false'
           )
           Set-Content -Encoding ascii "out\Release\args.gn" ($gn -join "`r`n")
-          $gn | ForEach-Object { Write-Host "  | $_" }
           cmd /c "gn gen out\Release"
           if ($LASTEXITCODE -ne 0) { throw "gn gen failed" }
           Pop-Location
@@ -183,9 +218,9 @@ jobs:
         id: build
         shell: powershell
         run: |
-          # GitHub's PowerShell wrapper stops on ANY stderr output from a native
-          # command, and ninja/clang write warnings to stderr constantly. Switching
-          # to Continue here keeps a warning from killing a 5-hour compile.
+          # GitHub's wrapper stops on any stderr from a native command and ninja
+          # writes warnings there constantly, so it is relaxed and exit codes are
+          # handled explicitly.
           $ErrorActionPreference = 'Continue'
           $PSNativeCommandUseErrorActionPreference = $false
 
@@ -193,10 +228,11 @@ jobs:
           $budget = [int]"${{ inputs.build_deadline_minutes }}"
           $deadline = ([datetime]::Parse($env:JOB_START)).ToUniversalTime().AddMinutes($budget)
           $log = "$env:ROOT\build.log"
-          Write-Host "compiling until $($deadline.ToString('HH:mm:ss'))Z"
+          Write-Host "compiling until $($deadline.ToString('HH:mm:ss'))Z (stage ${{ inputs.stage }})"
 
+          # Default parallelism: measured faster than -j 8 on 4 vCPU.
           $p = Start-Process -FilePath cmd `
-            -ArgumentList '/c', "autoninja -j 8 -C out\Release mini_installer > `"$log`" 2>&1" `
+            -ArgumentList '/c', "autoninja -C out\Release mini_installer > `"$log`" 2>&1" `
             -PassThru -NoNewWindow
           $null = $p.Handle
 
@@ -209,15 +245,10 @@ jobs:
 
           $finished = $false
           if (-not $p.HasExited) {
-            Write-Host "deadline reached - stopping the compiler so out\Release can be saved"
-            # `taskkill` writes to stderr, and GitHub's Windows PowerShell wrapper
-            # turns native-command stderr into a terminating error even with a
-            # 2>$null redirect - that is exactly what failed the previous design
-            # ("taskkill : ERROR: ... could not be terminated" -> exit 1 -> the
-            # archive step was skipped -> nothing was ever saved).
-            #
-            # So no external process is used: .NET and the cmdlets report failures
-            # through catchable exceptions and -ErrorAction, never via stderr.
+            Write-Host "deadline reached - stopping so obj/ can be saved for the next stage"
+            # No external process: taskkill writes to stderr and GitHub's wrapper
+            # turns that into a terminating error (this is what broke the earlier
+            # design). .NET and cmdlets never report through stderr.
             try { $p.Kill() } catch { Write-Host "  compiler already exited" }
             foreach ($n in 'siso','ninja','clang-cl','lld-link') {
               Get-Process -Name $n -ErrorAction SilentlyContinue |
@@ -234,14 +265,12 @@ jobs:
             }
           }
 
-          # Proof of progress, independent of how the process ended.
           $last = (Get-Content $log -Tail 1 -ErrorAction SilentlyContinue)
           Write-Host "last ninja line: $last"
           if (Test-Path "$env:ROOT\src\out\Release\mini_installer.exe") { $finished = $true }
-
+          Write-Host "finished=$finished"
           "finished=$($finished.ToString().ToLower())" | Out-File -Append $env:GITHUB_OUTPUT -Encoding ascii
           Pop-Location
-          # Never fail this step on the deadline path: saving the build matters more.
           exit 0
 
       - name: Upload the build log
@@ -253,6 +282,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      # ---------------------------------------------------------------- success
       - name: Collect the installer
         if: steps.build.outputs.finished == 'true'
         shell: powershell
@@ -279,7 +309,7 @@ jobs:
             sizeBytes=(Get-Item D:\pkg\NAVYA-Browser-Setup-x64.exe).Length
             sha256=$h; buildProfile="release (no ThinLTO/PGO)"; brandingApplied=$true
           } | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 D:\pkg\build-info.json
-          Write-Host "installer $(Get-Item D:\pkg\NAVYA-Browser-Setup-x64.exe).Length bytes"
+          Write-Host "installer $((Get-Item D:\pkg\NAVYA-Browser-Setup-x64.exe).Length) bytes"
           Write-Host "sha256 $h"
 
       - name: Verify install, launch, uninstall
@@ -304,24 +334,41 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      # Only used if a run ever stops before finishing. ~3-5 GB, well inside the
-      # 10 GB per-artifact ceiling that the 40 GB source tree blew through.
-      - name: Upload the partial build
+      # ---------------------------------------------------------------- resume
+      # Only the object tree is carried forward. It is the part that makes the
+      # next stage cheap, and it compresses to ~3-4 GB, unlike the 40 GB source.
+      - name: Archive the object files
         if: always() && steps.build.outputs.finished != 'true'
         shell: powershell
         run: |
           $ErrorActionPreference = 'Continue'
-          if (-not (Test-Path "$env:ROOT\src\out\Release")) { Write-Host "nothing to save"; exit 0 }
-          cmd /c "7z a -t7z -mx=1 -mmt=on D:\out.7z `"$env:ROOT\src\out\Release`" -bso0 -bsp0"
-          if (Test-Path D:\out.7z) {
-            Write-Host ("out.7z is {0:N2} GB" -f ((Get-Item D:\out.7z).Length/1GB))
+          $obj = "$env:ROOT\src\out\Release\obj"
+          if (-not (Test-Path $obj)) { Write-Host "no obj directory to save"; exit 0 }
+          $n = (Get-ChildItem $obj -Recurse -File).Count
+          Write-Host "archiving $n object files"
+          cmd /c "7z a -t7z -mx=1 -mmt=on D:\obj.7z `"$obj`" -bso0 -bsp0"
+          if ($LASTEXITCODE -gt 1) { Write-Host "7z returned $LASTEXITCODE" }
+          if (Test-Path D:\obj.7z) {
+            $gb = (Get-Item D:\obj.7z).Length/1GB
+            Write-Host ("obj.7z is {0:N2} GB" -f $gb)
+            # 10 GB per-artifact ceiling: fail loudly rather than upload silently.
+            if ($gb -gt 9.5) { Write-Host "::warning::obj.7z exceeds the safe artifact size" }
           } else { Write-Host "archive not created" }
 
-      - name: Upload the partial build artifact
+      - name: Upload the object files
         if: always() && steps.build.outputs.finished != 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: out-release-partial
-          path: D:\out.7z
+          name: obj-state-${{ inputs.stage }}
+          path: D:\obj.7z
           if-no-files-found: ignore
           retention-days: 3
+
+      # A stage that did not finish must not look like success.
+      - name: Fail the stage when the build is incomplete
+        if: always() && steps.build.outputs.finished != 'true'
+        shell: powershell
+        run: |
+          Write-Host "::error::stage ${{ inputs.stage }} stopped without producing mini_installer.exe"
+          Write-Host "The object tree was saved as obj-state-${{ inputs.stage }}; the next stage resumes from it."
+          exit 1

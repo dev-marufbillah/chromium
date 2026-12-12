@@ -1,0 +1,178 @@
+# NAVYA Browser - chained Windows x64 build
+#
+# Runs the compile stages back to back in ONE workflow run so the build
+# continues across the 6-hour job limit instead of restarting.
+#
+# Stage N restores the object files stage N-1 uploaded, so ninja picks up where
+# it stopped. A stage that reaches its deadline FAILS on purpose (an incomplete
+# build is not a success) and the chain moves on to the next stage.
+#
+# After any stage finally produces the installer, the release job runs only if
+# the installer also passed install/launch/uninstall verification.
+name: Build NAVYA Browser (Windows x64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      chromium_revision:
+        description: "Chromium commit (blank = the branding-verified pin)"
+        required: false
+        default: ""
+      build_deadline_minutes:
+        description: "Compile minutes per stage"
+        required: false
+        default: "280"
+      publish:
+        description: "Publish v1.0.0 when the build and verification pass"
+        type: boolean
+        default: true
+
+concurrency:
+  group: navya-windows-build
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  stage-1:
+    uses: ./.github/workflows/compile-windows.yml
+    with:
+      stage: 1
+      previous: 0
+      chromium_revision: ${{ inputs.chromium_revision }}
+      build_deadline_minutes: ${{ inputs.build_deadline_minutes }}
+
+  stage-2:
+    needs: stage-1
+    if: always() && !cancelled() && needs.stage-1.outputs.finished != 'true'
+    uses: ./.github/workflows/compile-windows.yml
+    with:
+      stage: 2
+      previous: 1
+      chromium_revision: ${{ inputs.chromium_revision }}
+      build_deadline_minutes: ${{ inputs.build_deadline_minutes }}
+
+  stage-3:
+    needs: [stage-1, stage-2]
+    if: |
+      always() && !cancelled() &&
+      needs.stage-1.outputs.finished != 'true' && needs.stage-2.outputs.finished != 'true'
+    uses: ./.github/workflows/compile-windows.yml
+    with:
+      stage: 3
+      previous: 2
+      chromium_revision: ${{ inputs.chromium_revision }}
+      build_deadline_minutes: ${{ inputs.build_deadline_minutes }}
+
+  stage-4:
+    needs: [stage-1, stage-2, stage-3]
+    if: |
+      always() && !cancelled() &&
+      needs.stage-1.outputs.finished != 'true' && needs.stage-2.outputs.finished != 'true' &&
+      needs.stage-3.outputs.finished != 'true'
+    uses: ./.github/workflows/compile-windows.yml
+    with:
+      stage: 4
+      previous: 3
+      chromium_revision: ${{ inputs.chromium_revision }}
+      build_deadline_minutes: ${{ inputs.build_deadline_minutes }}
+
+  release:
+    name: Publish v1.0.0
+    needs: [stage-1, stage-2, stage-3, stage-4]
+    if: |
+      always() && !cancelled() && inputs.publish &&
+      (needs.stage-1.outputs.finished == 'true' ||
+       needs.stage-2.outputs.finished == 'true' ||
+       needs.stage-3.outputs.finished == 'true' ||
+       needs.stage-4.outputs.finished == 'true')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Guard
+        run: |
+          test "${{ github.repository }}" = "dev-marufbillah/chromium" \
+            || { echo "refusing to publish for ${{ github.repository }}"; exit 1; }
+
+      - name: Download the verified installer
+        uses: actions/download-artifact@v4
+        with:
+          name: navya-installer
+          path: dist
+
+      - name: Gate - real installer
+        run: |
+          set -euo pipefail
+          ls -l dist
+          exe=dist/NAVYA-Browser-Setup-x64.exe
+          test -f "$exe" || { echo "installer missing"; exit 1; }
+          size=$(stat -c%s "$exe"); echo "size: $size"
+          test "$size" -gt 52428800 || { echo "smaller than 50 MB - refusing"; exit 1; }
+          head -c 2 "$exe" | grep -q 'MZ' || { echo "not a PE executable"; exit 1; }
+          file "$exe"
+
+      - name: Gate - checksum matches
+        run: |
+          set -euo pipefail
+          cd dist
+          recorded=$(node -e 'console.log(require("./build-info.json").sha256)')
+          actual=$(sha256sum NAVYA-Browser-Setup-x64.exe | cut -d' ' -f1)
+          echo "recorded=$recorded"; echo "actual=$actual"
+          test "$recorded" = "$actual" || { echo "checksum mismatch"; exit 1; }
+          echo "SHA256=$actual" >> "$GITHUB_ENV"
+
+      - name: Compose notes
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs=require("fs"); const i=require("./dist/build-info.json");
+            const mb=(i.sizeBytes/1048576).toFixed(1);
+            fs.writeFileSync("dist/RELEASE-NOTES.md",[
+              "# NAVYA Browser "+i.tag,"",
+              "The first public release of NAVYA Browser - a real Chromium-based desktop browser,",
+              "built from Chromium source at `"+i.chromiumRevision+"` and branded as NAVYA.","",
+              "## Download","",
+              "| file | size | SHA-256 |","| --- | --- | --- |",
+              "| `NAVYA-Browser-Setup-x64.exe` | "+mb+" MB | `"+i.sha256+"` |","",
+              "## System requirements","",
+              "- Windows 10 or Windows 11, 64-bit (x64)",
+              "- 4 GB RAM minimum, 8 GB recommended","- 500 MB free disk space","",
+              "## Install","",
+              "1. Download `NAVYA-Browser-Setup-x64.exe`.",
+              "2. Run it - NAVYA Browser installs and adds a Start Menu shortcut.",
+              "3. NAVYA Browser opens when the installer finishes.","",
+              "## Verify the download","","```",
+              "Get-FileHash .\\\\NAVYA-Browser-Setup-x64.exe -Algorithm SHA256","```",
+              "Compare with the SHA-256 above.","",
+              "## Uninstall","",
+              "Settings -> Apps -> Installed apps -> NAVYA Browser -> Uninstall.","",
+              "## Build provenance","",
+              "- product version: `"+i.version+"`",
+              "- Chromium revision: `"+i.chromiumRevision+"`",
+              "- built: `"+i.builtAtUtc+"`",
+              "- profile: "+i.buildProfile,
+              "- verified before publishing: installed, launched, rendered a page, uninstalled"
+            ].join("\n"));
+          '
+
+      - name: Draft, verify asset, publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag=v1.0.0
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "release $tag already exists - not overwriting"; exit 1
+          fi
+          gh release create "$tag" \
+            dist/NAVYA-Browser-Setup-x64.exe \
+            dist/NAVYA-Browser-Setup-x64.exe.sha256 \
+            dist/build-info.json \
+            --draft --title "NAVYA Browser $tag" --notes-file dist/RELEASE-NOTES.md
+          size=$(gh release view "$tag" --json assets \
+            --jq '.assets[] | select(.name=="NAVYA-Browser-Setup-x64.exe") | .size')
+          echo "uploaded asset size: $size"
+          test -n "$size" && test "$size" -gt 52428800 || { echo "asset truncated"; exit 1; }
+          gh release edit "$tag" --draft=false --latest
+          gh release view "$tag" --json url,tagName,isDraft,isLatest
